@@ -1,51 +1,74 @@
-from llm.ollama_client import OllamaClient
+from llm.groq_client import GroqClient
 from agent.parser import parse_llm_response
 from tools.registry import execute_tool, get_tools_schema_json
 from memory.short_term import Memory
-from core.config import SYSTEM_PROMPT
+from core.prompt_builder import build_system_prompt
+from core.state_manager import set_state
+
+from core.router import route_request
 
 class AgentExecutor:
     def __init__(self):
-        self.llm = OllamaClient()
+        self.llm = GroqClient()
         self.memory = Memory()
         
-        # Initialize the system prompt with tool schema
-        self.system_prompt = SYSTEM_PROMPT.format(tools_json=get_tools_schema_json())
-        self.memory.add_message("system", self.system_prompt)
+        # Initialize memory with a placeholder system prompt
+        self.memory.add_message("system", "Placeholder prompt.")
 
     def process_input(self, user_text: str):
+        # Refresh the system prompt dynamically on every request
+        self.memory.history[0] = {"role": "system", "content": build_system_prompt()}
         self.memory.add_message("user", user_text)
         
-        # Get response from LLM
-        raw_response = self.llm.chat(self.memory.get_messages())
+        actions = route_request(user_text)
         
-        # Add assistant's raw response to memory
-        self.memory.add_message("assistant", raw_response)
-        
-        try:
-            # Parse actions
-            actions = parse_llm_response(raw_response)
-            
-            tool_results = []
-            for action_obj in actions:
-                action_name = action_obj.get("action")
-                params = action_obj.get("params", {})
+        if not actions:
+            import core.config
+            if core.config.USE_LLM:
+                # LLM Logic (Complex tasks)
+                set_state("thinking")
+                raw_response = self.llm.chat(self.memory.get_messages())
                 
-                if action_name:
-                    # Execute tool
-                    result = execute_tool(action_name, params)
+                if "Groq API Error" in raw_response:
+                    print("\n[MochiDesk System]: AI API blocked or no tokens. Switching to OFFLINE MODE.")
+                    core.config.USE_LLM = False
                     
-                    # Store tool execution result
-                    if action_name != "speak":
-                        tool_results.append(f"Tool '{action_name}' executed. Result: {result}")
-            
-            # If there are background tool results, add them as a system message so the LLM knows what happened
-            if tool_results:
-                context_msg = "\\n".join(tool_results)
-                self.memory.add_message("system", f"Observation from tools:\\n{context_msg}")
+                self.memory.add_message("assistant", raw_response)
                 
-        except ValueError as e:
-            # Handle invalid JSON gracefully
-            error_msg = f"System Error: {str(e)}\\nPlease try again and return ONLY valid JSON array."
-            self.memory.add_message("system", error_msg)
-            print("[MochiDesk System]: Oops, my brain had a hiccup (JSON parse error).")
+                try:
+                    actions = parse_llm_response(raw_response)
+                except ValueError:
+                    print("\n[MochiDesk System]: Format parse failed, retrying once...")
+                    raw_response = self.llm.chat(self.memory.get_messages())
+                    self.memory.add_message("assistant", raw_response)
+                    try:
+                        actions = parse_llm_response(raw_response)
+                    except ValueError:
+                        print("\n[MochiDesk System]: Re-parse failed! Using Intent Fallback Router.")
+                        actions = route_request(user_text)
+                        if not actions:
+                            actions = [{"action": "respond", "params": {"message": "[Fallback] Formato estricto falló dos veces. No pude inferir por comandos fijos."}}]
+            else:
+                # OFFLINE MODE FALLBACK
+                actions = [{"action": "respond", "params": {"message": "[Modo Offline] El cerebro IA está desconectado. Solo puedo ejecutar tareas locales deterministas (abre [app], citas [mes])."}}]
+        
+        # Execute tools logic unconditionally
+        has_tools = any(a.get("action") and a.get("action") != "respond" for a in actions)
+        if has_tools:
+            set_state("executing")
+        elif any(a.get("action") == "respond" for a in actions):
+            set_state("responding")
+
+        tool_results = []
+        for action_obj in actions:
+            action_name = action_obj.get("action")
+            params = action_obj.get("params", {})
+            
+            if action_name:
+                result = execute_tool(action_name, params)
+                if action_name != "respond":
+                    tool_results.append(f"Tool '{action_name}' executed. Result: {result}")
+        
+        if tool_results:
+            context_msg = "\n".join(tool_results)
+            self.memory.add_message("system", f"Observation from tools:\n{context_msg}")

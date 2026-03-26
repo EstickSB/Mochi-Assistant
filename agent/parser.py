@@ -3,24 +3,21 @@ import re
 
 def parse_llm_response(text: str):
     """
-    Tries to extract and parse a JSON array from the LLM's text response.
+    Tries to extract and parse a JSON array from the LLM's text response using a safe fallback approach.
     """
-    # 1. Try to find JSON array brackets [ ]
-    match = re.search(r'\[.*\]', text, re.DOTALL)
-    if match:
-        json_str = match.group(0)
-    else:
-        # 2. Maybe it's a single object { }
-        match_obj = re.search(r'\{.*\}', text, re.DOTALL)
-        if match_obj:
-            json_str = "[" + match_obj.group(0) + "]"
-        else:
-            raise ValueError("No JSON format detected in the response.")
-            
     try:
-        data = json.loads(json_str)
-        if isinstance(data, dict):
-             return [data]
-        return data
-    except json.JSONDecodeError as e:
-        raise ValueError(f"Failed to decode JSON: {e}")
+        return json.loads(text)
+    except:
+        print("\n[MochiDesk System]: JSON parse error, attempting recovery...")
+        
+        # intentar extraer JSON manualmente
+        match = re.search(r'\[.*\]', text, re.DOTALL)
+        
+        if match:
+            try:
+                return json.loads(match.group())
+            except:
+                pass
+                
+        # Fallback de emergencia
+        raise ValueError("PARSE_ERROR")
